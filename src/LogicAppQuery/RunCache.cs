@@ -45,11 +45,13 @@ internal sealed class RunCache : IAsyncDisposable
 
     public static bool IsTerminal(string status) => TerminalStates.Contains(status);
 
+    public static string GetDefaultDataDirectory() => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "LogicAppQuery");
+
     public static async Task<RunCache> LoadAsync(string appName, string workflowName, string? directory = null)
     {
-        var dir = directory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LogicAppQuery");
+        var dir = directory ?? GetDefaultDataDirectory();
         EnsureDirectoryPermissions(dir);
 
         var dbPath = Path.Combine(dir, "LogicAppQuery.db");
@@ -228,9 +230,7 @@ internal sealed class RunCache : IAsyncDisposable
 
     internal static byte[] GetOrCreateKey(string? keyDirectory = null)
     {
-        var dir = keyDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LogicAppQuery");
+        var dir = keyDirectory ?? GetDefaultDataDirectory();
         Directory.CreateDirectory(dir);
 
         var keyFilePath = Path.Combine(dir, "cache.key");
