@@ -31,10 +31,12 @@ Press **Esc** or **Ctrl+C** to cancel a search, including in-progress requests a
 
 | Option | Short | Required | Description |
 |--------|-------|----------|-------------|
-| `--subscription` | `-s` | **Yes** | The Azure subscription ID containing the Logic App. |
+| `--preset` | `-p` | No* | Name of a saved connection preset (mutually exclusive with `--subscription` and `--tenant`). |
+| `--subscription` | `-s` | No* | The Azure subscription ID containing the Logic App (*either `--preset` or `--subscription` is required). |
 | `--app` | `-a` | **Yes** | The name of the Logic App Standard site. |
 | `--workflow` | `-w` | **Yes** | The name of the specific workflow to search within. |
 | `--search` | `-q` | **Yes** | The search term to find in the trigger and action inputs/outputs. |
+| `--resource-group` | `-g` | No | Resource group name (skips ARM discovery when specified). |
 | `--start` | | No | Filter: include runs starting on or after this time (ISO 8601, e.g. `2024-01-01`). |
 | `--end` | | No | Filter: include runs starting on or before this time. A date-only value such as `2024-12-31` uses `23:59:59.9999` on that date; explicit ISO 8601 timestamps are unchanged. |
 | `--tenant` | `-t` | No | Azure tenant ID (required when the subscription belongs to a non-default tenant). |
@@ -47,6 +49,50 @@ Search for the term `"error-code-500"` in a workflow named `ProcessOrder` within
 ```bash
 dotnet run -- -s "00000000-0000-0000-0000-000000000000" -a "my-logic-app" -w "ProcessOrder" -q "error-code-500" --start "2024-10-01T00:00:00Z"
 ```
+
+Or using a saved connection preset:
+
+```bash
+dotnet run -- --preset prod -a "my-logic-app" -w "ProcessOrder" -q "error-code-500"
+```
+
+## Connection Presets
+
+Save subscription and optional tenant IDs as named presets so you don't have to pass `--subscription` and `--tenant` on every command:
+
+```bash
+# Add a preset
+dotnet run -- preset add prod --subscription "00000000-0000-0000-0000-000000000000" --tenant "11111111-1111-1111-1111-111111111111"
+
+# List or view presets (add --json for machine-readable output)
+dotnet run -- preset list
+dotnet run -- preset view prod
+
+# Update a preset (supports --subscription, --tenant, --clear-tenant, --rename)
+dotnet run -- preset update prod --rename production --clear-tenant
+
+# Remove a preset
+dotnet run -- preset remove production
+```
+
+Presets are stored in `presets.json` in your local application data folder (`%LOCALAPPDATA%\LogicAppQuery` on Windows or `~/.local/share/LogicAppQuery` on Linux/macOS), separate from `LogicAppQuery.db`. `--preset` (`-p`) cannot be combined with `--subscription` (`-s`) or `--tenant` (`-t`).
+
+## Resource Discovery
+
+List Logic App Standard sites in a subscription (optionally filtered by resource group) or list workflows within a Logic App:
+
+```bash
+# List all Logic App Standard sites in a subscription (warms the resource group cache)
+dotnet run -- discover apps --preset prod
+
+# Filter by resource group and output JSON
+dotnet run -- discover apps --preset prod --resource-group my-rg --json
+
+# List all workflows in a Logic App Standard site
+dotnet run -- discover workflows --preset prod --app my-logic-app
+```
+
+Both `discover` subcommands support `--preset` / `-p`, `--subscription` / `-s`, `--tenant` / `-t`, `--resource-group` / `-g`, `--no-cache`, and `--json`.
 
 ## Content downloads
 
@@ -62,6 +108,8 @@ When a workflow run has reached a **terminal state** (e.g., `Succeeded`, `Failed
 
 Search progress and the final summary show run counts as `xxx fetched, xxx from cache`. Unreadable runs are counted separately rather than as successfully fetched.
 
-Add `--no-cache` to bypass the cache for a search. Existing cache entries are left unchanged, and no cache database is opened or created.
+Add `--no-cache` to bypass both the run cache and the resource group cache for a search or discovery command. Existing cache entries are left unchanged, and no cache database is opened or created.
+
+Resolved resource groups are also cached by `(TenantId, SubscriptionId, AppName)` in the `ResourceGroups` table of `LogicAppQuery.db` (and warmed by `discover apps`). If a cached resource group returns HTTP 404 (for example, if the Logic App moved), the cached entry is invalidated and re-discovered automatically.
 
 Caches are stored in a centralized SQLite database (`LogicAppQuery.db`) located in your local application data folder (`%LOCALAPPDATA%\LogicAppQuery` on Windows or `~/.local/share/LogicAppQuery` on Linux/macOS). Legacy JSON cache files from previous versions are automatically migrated to this database upon their first access.
