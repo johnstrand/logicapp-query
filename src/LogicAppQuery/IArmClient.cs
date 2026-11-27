@@ -1,7 +1,15 @@
 namespace LogicAppQuery;
 
+internal readonly record struct ThrottleEvent(
+    string Host,
+    TimeSpan Delay,
+    DateTimeOffset RetryAt,
+    bool IsWaiting);
+
 internal interface IArmClient
 {
+    event Action<ThrottleEvent>? ThrottleStatusChanged { add { } remove { } }
+
     Task<string> DiscoverResourceGroupAsync(string subscriptionId, string appName, CancellationToken ct);
 
     IAsyncEnumerable<WorkflowRun> ListRunsAsync(
@@ -22,4 +30,17 @@ internal interface IArmClient
         CancellationToken ct = default);
 
     Task<string?> FetchContentAsync(ContentLink link, CancellationToken ct);
+
+    void RegisterWorkflowHost(string appName) { }
+
+    IAsyncEnumerable<LogicAppSite> ListLogicAppsAsync(
+        string subscriptionId,
+        string? resourceGroup,
+        CancellationToken ct = default) => throw new NotImplementedException();
+
+    Task<IReadOnlyList<WorkflowSummary>> ListWorkflowsAsync(
+        string subscriptionId,
+        string resourceGroup,
+        string appName,
+        CancellationToken ct = default) => throw new NotImplementedException();
 }

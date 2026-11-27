@@ -562,4 +562,258 @@ public class SearchCommandTests
                 Directory.Delete(tempDir, true);
         }
     }
+
+    [Theory]
+    [InlineData(0, "0s")]
+    [InlineData(50, "0.05s")]
+    [InlineData(500, "0.5s")]
+    [InlineData(1000, "1s")]
+    [InlineData(1500, "1.5s")]
+    [InlineData(120000, "120s")]
+    public void FormatDelay_FormatsCorrectly(int milliseconds, string expected)
+    {
+        Assert.Equal(expected, SearchCommand.FormatDelay(TimeSpan.FromMilliseconds(milliseconds)));
+    }
+
+    [Theory]
+    [InlineData(-1000, "retrying...")]
+    [InlineData(0, "retrying...")]
+    [InlineData(250, "retrying in <1s...")]
+    [InlineData(1000, "retrying in 1s...")]
+    [InlineData(1200, "retrying in 2s...")]
+    public void FormatRemaining_FormatsCorrectly(int milliseconds, string expected)
+    {
+        Assert.Equal(expected, SearchCommand.FormatRemaining(TimeSpan.FromMilliseconds(milliseconds)));
+    }
+
+    [Fact]
+    public void FormatDiscoveryStatus_HandlesNormalThrottledAndEscapedHost()
+    {
+        Assert.Equal("Discovering resource group...", SearchCommand.FormatDiscoveryStatus(null, null));
+
+        var throttled = SearchCommand.FormatDiscoveryStatus("management.azure.com", TimeSpan.FromSeconds(5));
+        Assert.Equal("Discovering resource group...  |  [yellow]HTTP 429 (management.azure.com), retrying in 5s...[/]", throttled);
+
+        var escaped = SearchCommand.FormatDiscoveryStatus("evil[red]\u001b[31m", TimeSpan.FromSeconds(2));
+        Assert.Equal("Discovering resource group...  |  [yellow]HTTP 429 (evil[[red]]), retrying in 2s...[/]", escaped);
+    }
+
+    [Fact]
+    public void FormatSearchStatus_HandlesNormalThrottledAndEscapedHost()
+    {
+        Assert.Equal("Starting...", SearchCommand.FormatSearchStatus(null, 0, 0, 0, 0, 0, null, null));
+
+        var startTime = new DateTimeOffset(2026, 10, 22, 8, 0, 0, TimeSpan.Zero);
+        Assert.Equal(
+            "2026-10-22  |  Searched 2 run(s), 1 match(es) (1 fetched, 1 from cache)...",
+            SearchCommand.FormatSearchStatus(startTime, 2, 1, 1, 1, 0, null, null));
+
+        Assert.Equal(
+            "2026-10-22  |  Searched 2 run(s), 1 match(es) (1 fetched, 0 from cache), 1 unreadable...",
+            SearchCommand.FormatSearchStatus(startTime, 2, 1, 1, 0, 1, null, null));
+
+        Assert.Equal(
+            "[yellow]HTTP 429 (management.azure.com), retrying in 10s...[/]",
+            SearchCommand.FormatSearchStatus(null, 0, 0, 0, 0, 0, "management.azure.com", TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(
+            "[yellow]HTTP 429 (evil[[red]]), retrying in 10s...[/]  |  Searched 3 run(s), 1 match(es)",
+            SearchCommand.FormatSearchStatus(startTime, 3, 1, 2, 1, 0, "evil[red]\u001b[31m", TimeSpan.FromSeconds(10)));
+    }
+
+    private sealed class ThrottlingMockHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(handler(request));
+    }
+
+    private sealed class FakeTokenCredential : Azure.Core.TokenCredential
+    {
+        public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken)
+            => new("fake-token", DateTimeOffset.UtcNow.AddHours(1));
+
+        public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken)
+            => new(new Azure.Core.AccessToken("fake-token", DateTimeOffset.UtcNow.AddHours(1)));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ThrottledDuringDiscoveryAndSearch_RendersCleanOutputWithoutDuplicates()
+    {
+        var discoveryCalls = 0;
+        var contentCallsByRun = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        var handler = new ThrottlingMockHttpHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/resources", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref discoveryCalls) == 1)
+                {
+                    var resp = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+                    resp.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(50));
+                    return resp;
+                }
+
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"id":"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/my-app","kind":"workflowapp"}]}""")
+                };
+            }
+
+            if (path.EndsWith("/runs", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""
+                        {
+                          "value": [
+                            {"name": "run1", "properties": {"status": "Succeeded", "startTime": "2026-10-22T08:00:00Z"}},
+                            {"name": "run2", "properties": {"status": "Succeeded", "startTime": "2026-10-22T08:01:00Z"}}
+                          ]
+                        }
+                        """)
+                };
+            }
+
+            if (path.EndsWith("/runs/run1/actions", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"properties":{"inputsLink":{"uri":"https://management.azure.com/content/run1?sig=secret-value","contentSize":30}}}]}""")
+                };
+            }
+
+            if (path.EndsWith("/runs/run2/actions", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"properties":{"inputsLink":{"uri":"https://management.azure.com/content/run2?sig=secret-value","contentSize":30}}}]}""")
+                };
+            }
+
+            if (path.StartsWith("/content/", StringComparison.Ordinal))
+            {
+                var attempt = contentCallsByRun.AddOrUpdate(path, 1, (_, existing) => existing + 1);
+                if (attempt == 1)
+                {
+                    var resp = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+                    resp.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(200));
+                    return resp;
+                }
+
+                var payload = path.EndsWith("/run1", StringComparison.Ordinal)
+                    ? """{"message":"found search-target here"}"""
+                    : """{"message":"nothing relevant"}""";
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(payload) };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        });
+
+        var client = new ArmClient(new FakeTokenCredential(), new HttpClient(handler));
+        var console = new TestConsole();
+        console.Profile.Capabilities.Interactive = false;
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        try
+        {
+            var command = new SearchCommand(client, tempDir, console);
+            await command.ExecuteAsync("sub", "my-app", "workflow", "search-target", null, null, CancellationToken.None);
+
+            var output = console.Output;
+            Assert.Contains("Discovering resource group... rg", output);
+            Assert.Contains("Rate limited: HTTP 429 from management.azure.com.", output);
+            Assert.DoesNotContain("secret-value", output);
+            Assert.DoesNotContain("sig=", output);
+            Assert.Contains("Found 1 match(es)", output);
+            Assert.Contains("Paused 2 time(s) due to HTTP 429 rate limiting.", output);
+
+            var rateLimitedLineCount = output.Split('\n')
+                .Count(line => line.Contains("Rate limited: HTTP 429 from management.azure.com.", StringComparison.Ordinal));
+            Assert.Equal(2, rateLimitedLineCount);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_InteractiveConsoleWithThrottling_CompletesCleanly()
+    {
+        var discoveryCalls = 0;
+        var contentCalls = 0;
+        var handler = new ThrottlingMockHttpHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/resources", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref discoveryCalls) == 1)
+                {
+                    var resp = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+                    resp.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(50));
+                    return resp;
+                }
+
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"id":"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/my-app","kind":"workflowapp"}]}""")
+                };
+            }
+
+            if (path.EndsWith("/runs", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"name":"run1","properties":{"status":"Succeeded","startTime":"2026-10-22T08:00:00Z"}}]}""")
+                };
+            }
+
+            if (path.EndsWith("/runs/run1/actions", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"properties":{"inputsLink":{"uri":"https://management.azure.com/content/run1","contentSize":30}}}]}""")
+                };
+            }
+
+            if (path.StartsWith("/content/", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref contentCalls) == 1)
+                {
+                    var resp = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+                    resp.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(50));
+                    return resp;
+                }
+
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"message":"found search-target here"}""")
+                };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        });
+
+        var client = new ArmClient(new FakeTokenCredential(), new HttpClient(handler));
+        var console = new TestConsole();
+        console.Profile.Capabilities.Interactive = true;
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        try
+        {
+            var command = new SearchCommand(client, tempDir, console);
+            await command.ExecuteAsync("sub", "my-app", "workflow", "search-target", null, null, CancellationToken.None);
+
+            var output = console.Output;
+            Assert.Contains("Found 1 match(es)", output);
+            Assert.Contains("Paused 2 time(s) due to HTTP 429 rate limiting.", output);
+            Assert.DoesNotContain("Rate limited:", output);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
 }

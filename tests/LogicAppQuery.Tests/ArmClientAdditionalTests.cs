@@ -136,6 +136,114 @@ public class ArmClientAdditionalTests
         Assert.Equal(TimeSpan.FromSeconds(120), ArmClient.GetRetryDelay(response, 0, DateTimeOffset.UtcNow));
     }
 
+    [Fact]
+    public async Task Requests_Throttled_RaisesThrottleEventsWithHostOnly()
+    {
+        var attempts = 0;
+        var handler = new MockHttpMessageHandler(_ =>
+        {
+            if (++attempts == 1)
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(50));
+                return response;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("payload") };
+        });
+        var client = new ArmClient(new FakeTokenCredential(), new HttpClient(handler));
+        var events = new List<ThrottleEvent>();
+        client.ThrottleStatusChanged += ev => events.Add(ev);
+
+        var content = await client.FetchContentAsync(
+            new ContentLink("https://storage.blob.core.windows.net/content?sig=secret-token", 10),
+            CancellationToken.None);
+
+        Assert.Equal("payload", content);
+        Assert.Equal(2, events.Count);
+        Assert.True(events[0].IsWaiting);
+        Assert.Equal("storage.blob.core.windows.net", events[0].Host);
+        Assert.True(events[0].Delay > TimeSpan.Zero);
+        Assert.False(events[1].IsWaiting);
+        Assert.Equal("storage.blob.core.windows.net", events[1].Host);
+        Assert.DoesNotContain(events, e => e.Host.Contains("secret-token", StringComparison.Ordinal) || e.Host.Contains("sig=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Requests_CancelledDuringRetryWait_RaisesThrottleEndEvent()
+    {
+        using var cts = new CancellationTokenSource();
+        var handler = new MockHttpMessageHandler(_ =>
+        {
+            cts.CancelAfter(TimeSpan.FromMilliseconds(50));
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromHours(1));
+            return response;
+        });
+        var client = new ArmClient(new FakeTokenCredential(), new HttpClient(handler));
+        var events = new List<ThrottleEvent>();
+        client.ThrottleStatusChanged += ev => events.Add(ev);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => client.FetchContentAsync(
+                new ContentLink("https://storage.blob.core.windows.net/content?sig=test", 10),
+                cts.Token).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(2, events.Count);
+        Assert.True(events[0].IsWaiting);
+        Assert.False(events[1].IsWaiting);
+        Assert.Equal("storage.blob.core.windows.net", events[0].Host);
+        Assert.Equal("storage.blob.core.windows.net", events[1].Host);
+    }
+
+    [Fact]
+    public async Task Requests_ConcurrentThrottling_SharesHostCooldown()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callTimestamps = new List<DateTimeOffset>();
+        var callCount = 0;
+        var handlerLock = new object();
+
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            int currentCall;
+            lock (handlerLock)
+            {
+                currentCall = ++callCount;
+                callTimestamps.Add(DateTimeOffset.UtcNow);
+            }
+
+            if (currentCall == 1)
+            {
+                gate.TrySetResult();
+                var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+                return response;
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"value":[{"id":"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/app","kind":"workflowapp"}]}""")
+            };
+        });
+
+        var client = new ArmClient(new FakeTokenCredential(), new HttpClient(handler));
+
+        var firstTask = client.DiscoverResourceGroupAsync("sub", "app", CancellationToken.None);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+
+        var secondTask = client.DiscoverResourceGroupAsync("sub", "app", CancellationToken.None);
+        var results = await Task.WhenAll(firstTask, secondTask);
+
+        Assert.All(results, rg => Assert.Equal("rg", rg));
+        Assert.Equal(3, callCount);
+        Assert.Equal(3, callTimestamps.Count);
+        Assert.True(callTimestamps[1] - callTimestamps[0] >= TimeSpan.FromMilliseconds(850),
+            $"Expected second request to honor cooldown, actual delta was {(callTimestamps[1] - callTimestamps[0]).TotalMilliseconds:0}ms");
+        Assert.True(callTimestamps[2] - callTimestamps[0] >= TimeSpan.FromMilliseconds(850),
+            $"Expected third request to honor cooldown, actual delta was {(callTimestamps[2] - callTimestamps[0]).TotalMilliseconds:0}ms");
+    }
+
     private static async Task ExecuteRequestAsync(ArmClient client, string operation, CancellationToken ct)
     {
         switch (operation)

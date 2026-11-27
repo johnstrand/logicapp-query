@@ -17,6 +17,9 @@ internal sealed partial class ArmClient(TokenCredential credential, HttpClient h
     private readonly string _armScope = $"{baseUrl.TrimEnd('/')}/.default";
     private readonly string _armHost = new Uri(baseUrl).Host;
     private readonly ConcurrentDictionary<string, byte> _workflowHosts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _hostThrottleUntilTicks = new(StringComparer.OrdinalIgnoreCase);
+
+    public event Action<ThrottleEvent>? ThrottleStatusChanged;
 
     private Task<AccessToken>? _tokenTask;
     private readonly object _tokenLock = new();
@@ -58,12 +61,38 @@ internal sealed partial class ArmClient(TokenCredential credential, HttpClient h
         return TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, Math.Min(retryCount, 6))));
     }
 
+    private DateTimeOffset RecordHostThrottle(string host, DateTimeOffset retryNow, TimeSpan delay)
+    {
+        var maxDelay = DateTimeOffset.MaxValue - retryNow;
+        var candidateRetryAt = delay < maxDelay ? retryNow + delay : DateTimeOffset.MaxValue;
+        var targetTicks = candidateRetryAt.UtcTicks;
+        var effectiveTicks = _hostThrottleUntilTicks.AddOrUpdate(
+            host,
+            targetTicks,
+            (_, existingTicks) => Math.Max(existingTicks, targetTicks));
+        return new DateTimeOffset(effectiveTicks, TimeSpan.Zero);
+    }
+
     async Task<HttpResponseMessage> SendGetAsync(string uri, string? bearer, CancellationToken ct)
     {
+        var host = new Uri(uri).Host;
         var retryCount = 0;
+        var waitedUntilTicks = 0L;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+
+            var now = DateTimeOffset.UtcNow;
+            if (_hostThrottleUntilTicks.TryGetValue(host, out var untilTicks) &&
+                untilTicks > waitedUntilTicks &&
+                untilTicks > now.UtcTicks)
+            {
+                var preflightDelay = new DateTimeOffset(untilTicks, TimeSpan.Zero) - now;
+                await Task.Delay(preflightDelay, ct);
+                waitedUntilTicks = untilTicks;
+                continue;
+            }
+
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             if (bearer is not null)
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
@@ -72,11 +101,25 @@ internal sealed partial class ArmClient(TokenCredential credential, HttpClient h
             if (response.StatusCode != System.Net.HttpStatusCode.TooManyRequests)
                 return response;
 
-            var delay = GetRetryDelay(response, retryCount, DateTimeOffset.UtcNow);
+            var retryNow = DateTimeOffset.UtcNow;
+            var delay = GetRetryDelay(response, retryCount, retryNow);
             response.Dispose();
             retryCount = Math.Min(retryCount + 1, 6);
-            Console.Error.WriteLine($"HTTP 429 from {new Uri(uri).Host}. Waiting {delay.TotalSeconds:0.###} seconds before retrying.");
-            await Task.Delay(delay, ct);
+
+            var retryAt = RecordHostThrottle(host, retryNow, delay);
+            var effectiveDelay = retryAt > retryNow ? retryAt - retryNow : TimeSpan.Zero;
+
+            ThrottleStatusChanged?.Invoke(new ThrottleEvent(host, effectiveDelay, retryAt, IsWaiting: true));
+            try
+            {
+                await Task.Delay(effectiveDelay, ct);
+            }
+            finally
+            {
+                ThrottleStatusChanged?.Invoke(new ThrottleEvent(host, TimeSpan.Zero, retryAt, IsWaiting: false));
+            }
+
+            waitedUntilTicks = retryAt.UtcTicks;
         }
     }
 
@@ -109,7 +152,9 @@ internal sealed partial class ArmClient(TokenCredential credential, HttpClient h
             var safeContent = content.Length > 256 ? content[..256] + "..." : content;
             throw new HttpRequestException(
                 $"ARM API request failed with status code {(int)resp.StatusCode} ({resp.ReasonPhrase}). " +
-                $"URL: {url}\nContent: {safeContent}");
+                $"URL: {url}\nContent: {safeContent}",
+                inner: null,
+                statusCode: resp.StatusCode);
         }
 
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
@@ -131,6 +176,203 @@ internal sealed partial class ArmClient(TokenCredential credential, HttpClient h
                 yield return item;
             nextUrl = page.NextLink;
         }
+    }
+
+    public void RegisterWorkflowHost(string appName)
+    {
+        if (!AppNameRegex().IsMatch(appName))
+        {
+            throw new ArgumentException($"Invalid app name format: {appName}. Only alphanumeric characters and hyphens are allowed.", nameof(appName));
+        }
+
+        _workflowHosts.TryAdd($"{appName}.azurewebsites.net", 0);
+    }
+
+    internal static string ExtractSiteName(string resourceId)
+    {
+        ArgumentNullException.ThrowIfNull(resourceId);
+
+        var lastSlash = resourceId.LastIndexOf('/');
+        while (lastSlash >= 0 && lastSlash == resourceId.Length - 1)
+        {
+            resourceId = resourceId[..lastSlash];
+            lastSlash = resourceId.LastIndexOf('/');
+        }
+
+        var name = lastSlash >= 0 ? resourceId[(lastSlash + 1)..] : resourceId;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new InvalidOperationException($"Could not extract site name from resource ID: {resourceId}");
+        }
+
+        return name;
+    }
+
+    public async IAsyncEnumerable<LogicAppSite> ListLogicAppsAsync(
+        string subscriptionId,
+        string? resourceGroup,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        var filter = Uri.EscapeDataString("resourceType eq 'Microsoft.Web/sites'");
+        var url = !string.IsNullOrWhiteSpace(resourceGroup)
+            ? $"{_baseUrl}/subscriptions/{Uri.EscapeDataString(subscriptionId)}/resourceGroups/{Uri.EscapeDataString(resourceGroup.Trim())}/resources?$filter={filter}&api-version=2021-04-01"
+            : $"{_baseUrl}/subscriptions/{Uri.EscapeDataString(subscriptionId)}/resources?$filter={filter}&api-version=2021-04-01";
+
+        await foreach (var item in GetPaginatedAsync<ResourceListResponse, ResourceItem>(url, ct))
+        {
+            if (item.Kind?.Contains("workflowapp", StringComparison.OrdinalIgnoreCase) != true)
+                continue;
+
+            var rg = ExtractResourceGroup(item.Id);
+            var name = !string.IsNullOrWhiteSpace(item.Name) ? item.Name : ExtractSiteName(item.Id);
+            yield return new LogicAppSite(name, rg, item.Location ?? string.Empty);
+        }
+    }
+
+    public async Task<IReadOnlyList<WorkflowSummary>> ListWorkflowsAsync(
+        string subscriptionId,
+        string resourceGroup,
+        string appName,
+        CancellationToken ct = default)
+    {
+        if (!AppNameRegex().IsMatch(appName))
+        {
+            throw new ArgumentException($"Invalid app name format: {appName}. Only alphanumeric characters and hyphens are allowed.", nameof(appName));
+        }
+
+        var results = new List<WorkflowSummary>();
+        string? nextUrl = $"{_baseUrl}/subscriptions/{Uri.EscapeDataString(subscriptionId)}/resourceGroups/{Uri.EscapeDataString(resourceGroup)}" +
+                          $"/providers/Microsoft.Web/sites/{Uri.EscapeDataString(appName)}" +
+                          $"/hostruntime/runtime/webhooks/workflow/api/management/workflows?api-version=2018-11-01";
+
+        while (nextUrl is not null)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var doc = await GetArmJsonAsync<JsonDocument>(nextUrl, ct);
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var element in doc.RootElement.EnumerateArray())
+                {
+                    if (ParseWorkflowSummary(element) is { } summary)
+                        results.Add(summary);
+                }
+                nextUrl = null;
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (TryGetPropertyIgnoreCase(doc.RootElement, "value", out var valueElement) &&
+                    valueElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var element in valueElement.EnumerateArray())
+                    {
+                        if (ParseWorkflowSummary(element) is { } summary)
+                            results.Add(summary);
+                    }
+                }
+
+                nextUrl = TryGetStringIgnoreCase(doc.RootElement, "nextLink");
+            }
+            else
+            {
+                nextUrl = null;
+            }
+        }
+
+        results.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        return results;
+    }
+
+    internal static WorkflowSummary? ParseWorkflowSummary(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+            return null;
+
+        var rawName = TryGetStringIgnoreCase(element, "name");
+        if (string.IsNullOrWhiteSpace(rawName))
+            return null;
+
+        var slashIndex = rawName.LastIndexOf('/');
+        var name = slashIndex >= 0 && slashIndex < rawName.Length - 1
+            ? rawName[(slashIndex + 1)..]
+            : rawName;
+
+        TryGetPropertyIgnoreCase(element, "properties", out var props);
+
+        var kind = TryGetStringIgnoreCase(element, "kind")
+                   ?? (props.ValueKind == JsonValueKind.Object ? TryGetStringIgnoreCase(props, "kind") : null)
+                   ?? string.Empty;
+
+        string? state = null;
+        var isDisabled = TryGetBoolIgnoreCase(element, "isDisabled")
+                         ?? (props.ValueKind == JsonValueKind.Object ? TryGetBoolIgnoreCase(props, "isDisabled") : null);
+        if (isDisabled.HasValue)
+        {
+            state = isDisabled.Value ? "Disabled" : "Enabled";
+        }
+        else if (props.ValueKind == JsonValueKind.Object)
+        {
+            state = TryGetStringIgnoreCase(props, "flowState")
+                    ?? TryGetStringIgnoreCase(props, "state");
+        }
+
+        JsonElement healthElement = default;
+        var hasHealth = TryGetPropertyIgnoreCase(element, "health", out healthElement)
+                        || (props.ValueKind == JsonValueKind.Object && TryGetPropertyIgnoreCase(props, "health", out healthElement));
+        if (hasHealth && healthElement.ValueKind == JsonValueKind.Object)
+        {
+            var healthState = TryGetStringIgnoreCase(healthElement, "state");
+            if (!string.IsNullOrWhiteSpace(healthState) &&
+                !healthState.Equals("Healthy", StringComparison.OrdinalIgnoreCase))
+            {
+                state = !string.IsNullOrWhiteSpace(state) &&
+                        !state.Contains(healthState, StringComparison.OrdinalIgnoreCase)
+                    ? $"{state} ({healthState})"
+                    : healthState;
+            }
+        }
+
+        return new WorkflowSummary(name, kind, state ?? string.Empty);
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        if (obj.ValueKind == JsonValueKind.Object)
+        {
+            if (obj.TryGetProperty(name, out value))
+                return true;
+
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = prop.Value;
+                    return true;
+                }
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static string? TryGetStringIgnoreCase(JsonElement obj, string name)
+    {
+        return TryGetPropertyIgnoreCase(obj, name, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+    }
+
+    private static bool? TryGetBoolIgnoreCase(JsonElement obj, string name)
+    {
+        if (!TryGetPropertyIgnoreCase(obj, name, out var el))
+            return null;
+
+        return el.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null
+        };
     }
 
     public async Task<string> DiscoverResourceGroupAsync(string subscriptionId, string appName, CancellationToken ct)

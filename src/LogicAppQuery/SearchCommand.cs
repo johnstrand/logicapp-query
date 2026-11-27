@@ -1,4 +1,5 @@
 using Spectre.Console;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -21,7 +22,9 @@ internal partial class SearchCommand(IArmClient armClient, string? cacheDirector
         DateTimeOffset? start,
         DateTimeOffset? end,
         CancellationToken ct,
-        bool noCache = false)
+        bool noCache = false,
+        string? tenantId = null,
+        string? resourceGroup = null)
     {
         _console.MarkupLine($"[bold]App:[/]      [cyan]{Markup.Escape(StripAnsiEscapeSequences(appName))}[/]");
         _console.MarkupLine($"[bold]Workflow:[/] [cyan]{Markup.Escape(StripAnsiEscapeSequences(workflowName))}[/]");
@@ -30,64 +33,155 @@ internal partial class SearchCommand(IArmClient armClient, string? cacheDirector
         if (end.HasValue)   _console.MarkupLine($"[bold]To:[/]       {end.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC");
         _console.WriteLine();
 
-        _console.Markup("[grey]Discovering resource group...[/] ");
-        string resourceGroup;
+        using var statusDisplay = new StatusDisplay(_console, _consoleLock);
+        armClient.ThrottleStatusChanged += statusDisplay.OnThrottleStatusChanged;
         try
         {
-            resourceGroup = await armClient.DiscoverResourceGroupAsync(subscriptionId, appName, ct);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            _console.MarkupLine("[red]failed[/]");
-            _console.MarkupLine($"[red]Error:[/] {Markup.Escape(StripAnsiEscapeSequences(ex.Message))}");
-            return;
-        }
-        _console.MarkupLine($"[green]{Markup.Escape(StripAnsiEscapeSequences(resourceGroup))}[/]");
-        _console.WriteLine();
+            await using var rgCache = noCache || !string.IsNullOrWhiteSpace(resourceGroup)
+                ? null
+                : await ResourceGroupCache.LoadAsync(cacheDirectory);
 
-        await using var cache = noCache ? null : await RunCache.LoadAsync(appName, workflowName, cacheDirectory);
-
-        var state = new SearchState
-        {
-            Cache = cache,
-            SubscriptionId = subscriptionId,
-            ResourceGroup = resourceGroup,
-            AppName = appName,
-            WorkflowName = workflowName,
-            SearchTerm = searchTerm
-        };
-
-        await _console.Status()
-            .Spinner(Spinner.Known.Dots)
-            .StartAsync("Starting...", async ctx =>
+            string resolvedRg;
+            bool usedCachedRg = false;
+            if (!string.IsNullOrWhiteSpace(resourceGroup))
             {
-                var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount * 2, CancellationToken = ct };
-                await Parallel.ForEachAsync(armClient.ListRunsAsync(
-                    subscriptionId, resourceGroup, appName, workflowName, start, end, ct), options, async (run, token) =>
-                {
-                    await ProcessRunAsync(run, state, ctx, token);
-                });
-            });
+                resolvedRg = resourceGroup.Trim();
+                armClient.RegisterWorkflowHost(appName);
+                _console.MarkupLine($"[grey]Resource group:[/] [green]{Markup.Escape(StripAnsiEscapeSequences(resolvedRg))}[/]");
+            }
+            else
+            {
+                var cachedRg = rgCache is not null
+                    ? await rgCache.TryGetAsync(tenantId, subscriptionId, appName)
+                    : null;
 
-        _console.Write(new Rule());
-        _console.MarkupLine(
-            state.MatchCount > 0
-                ? $"Searched [bold]{state.RunCount}[/] run(s). Found [bold green]{state.MatchCount}[/] match(es)."
-                : $"Searched [bold]{state.RunCount}[/] run(s). [yellow]No matches found.[/]");
-        _console.MarkupLine($"[grey]{state.FetchCount} fetched, {state.CacheHits} from cache.[/]");
-        if (state.FetchFailCount > 0)
-            _console.MarkupLine($"[yellow]Warning:[/] Could not read content for {state.FetchFailCount} run(s) — they were skipped.");
+                if (cachedRg is not null)
+                {
+                    resolvedRg = cachedRg;
+                    usedCachedRg = true;
+                    armClient.RegisterWorkflowHost(appName);
+                    _console.MarkupLine($"[grey]Discovering resource group...[/] [green]{Markup.Escape(StripAnsiEscapeSequences(resolvedRg))}[/] [dim](cached)[/]");
+                }
+                else
+                {
+                    try
+                    {
+                        resolvedRg = await DiscoverResourceGroupWithSpinnerAsync(statusDisplay, subscriptionId, appName, ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                    {
+                        _console.MarkupLine("[grey]Discovering resource group...[/] [red]failed[/]");
+                        _console.MarkupLine($"[red]Error:[/] {Markup.Escape(StripAnsiEscapeSequences(ex.Message))}");
+                        return;
+                    }
+
+                    if (rgCache is not null)
+                        await rgCache.SetAsync(tenantId, subscriptionId, appName, resolvedRg);
+
+                    _console.MarkupLine($"[grey]Discovering resource group...[/] [green]{Markup.Escape(StripAnsiEscapeSequences(resolvedRg))}[/]");
+                }
+            }
+            _console.WriteLine();
+
+            await using var cache = noCache ? null : await RunCache.LoadAsync(appName, workflowName, cacheDirectory);
+
+            SearchState state = null!;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                state = new SearchState
+                {
+                    Cache = cache,
+                    SubscriptionId = subscriptionId,
+                    ResourceGroup = resolvedRg,
+                    AppName = appName,
+                    WorkflowName = workflowName,
+                    SearchTerm = searchTerm
+                };
+
+                try
+                {
+                    await _console.Status()
+                        .Spinner(Spinner.Known.Dots)
+                        .StartAsync("Starting...", async ctx =>
+                        {
+                            statusDisplay.BeginSearch(ctx, state);
+                            try
+                            {
+                                var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount * 2, CancellationToken = ct };
+                                await Parallel.ForEachAsync(armClient.ListRunsAsync(
+                                    subscriptionId, resolvedRg, appName, workflowName, start, end, ct), options, async (run, token) =>
+                                {
+                                    await ProcessRunAsync(run, state, statusDisplay, token);
+                                });
+                            }
+                            finally
+                            {
+                                statusDisplay.EndStatus();
+                            }
+                        });
+                    break;
+                }
+                catch (HttpRequestException ex) when (attempt == 0 && usedCachedRg && state.RunCount == 0 && ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    if (rgCache is not null)
+                        await rgCache.RemoveAsync(tenantId, subscriptionId, appName);
+
+                    var rediscoveredRg = await DiscoverResourceGroupWithSpinnerAsync(statusDisplay, subscriptionId, appName, ct);
+                    if (rediscoveredRg.Equals(resolvedRg, StringComparison.OrdinalIgnoreCase))
+                        throw;
+
+                    if (rgCache is not null)
+                        await rgCache.SetAsync(tenantId, subscriptionId, appName, rediscoveredRg);
+
+                    _console.MarkupLine($"[yellow]Cached resource group was stale; rediscovered:[/] [green]{Markup.Escape(StripAnsiEscapeSequences(rediscoveredRg))}[/]");
+                    resolvedRg = rediscoveredRg;
+                    usedCachedRg = false;
+                }
+            }
+
+            _console.Write(new Rule());
+            _console.MarkupLine(
+                state.MatchCount > 0
+                    ? $"Searched [bold]{state.RunCount}[/] run(s). Found [bold green]{state.MatchCount}[/] match(es)."
+                    : $"Searched [bold]{state.RunCount}[/] run(s). [yellow]No matches found.[/]");
+            _console.MarkupLine($"[grey]{state.FetchCount} fetched, {state.CacheHits} from cache.[/]");
+            if (state.FetchFailCount > 0)
+                _console.MarkupLine($"[yellow]Warning:[/] Could not read content for {state.FetchFailCount} run(s) — they were skipped.");
+            if (statusDisplay.ThrottlePauseCount > 0)
+                _console.MarkupLine($"[grey]Paused {statusDisplay.ThrottlePauseCount} time(s) due to HTTP 429 rate limiting.[/]");
+        }
+        finally
+        {
+            armClient.ThrottleStatusChanged -= statusDisplay.OnThrottleStatusChanged;
+        }
     }
 
-    private async Task ProcessRunAsync(WorkflowRun run, SearchState state, StatusContext ctx, CancellationToken token)
+    private async Task<string> DiscoverResourceGroupWithSpinnerAsync(
+        StatusDisplay statusDisplay,
+        string subscriptionId,
+        string appName,
+        CancellationToken ct)
+    {
+        return await _console.Status()
+            .Spinner(Spinner.Known.Dots)
+            .StartAsync("Discovering resource group...", async ctx =>
+            {
+                statusDisplay.BeginDiscovery(ctx);
+                try
+                {
+                    return await armClient.DiscoverResourceGroupAsync(subscriptionId, appName, ct);
+                }
+                finally
+                {
+                    statusDisplay.EndStatus();
+                }
+            });
+    }
+
+    private async Task ProcessRunAsync(WorkflowRun run, SearchState state, StatusDisplay statusDisplay, CancellationToken token)
     {
         Interlocked.Increment(ref state.RunCount);
-        ctx.Status(
-            $"{run.Properties.StartTime.UtcDateTime:yyyy-MM-dd}  |  " +
-            $"Searched {state.RunCount} run(s), {state.MatchCount} match(es)" +
-            $" ({state.FetchCount} fetched, {state.CacheHits} from cache)" +
-            (state.FetchFailCount > 0 ? $", {state.FetchFailCount} unreadable" : "") +
-            "...");
+        statusDisplay.UpdateSearchProgress(run.Properties.StartTime);
 
         var isTerminal = RunCache.IsTerminal(run.Properties.Status);
         string? content;
@@ -234,6 +328,7 @@ internal partial class SearchCommand(IArmClient armClient, string? cacheDirector
         public int FetchFailCount;
         public int FetchCount;
         public int CacheHits;
+        public DateTimeOffset? LatestRunStartTime;
 
         public required RunCache? Cache { get; init; }
         public required string SubscriptionId { get; init; }
@@ -241,6 +336,263 @@ internal partial class SearchCommand(IArmClient armClient, string? cacheDirector
         public required string AppName { get; init; }
         public required string WorkflowName { get; init; }
         public required string SearchTerm { get; init; }
+    }
+
+    private sealed class StatusDisplay(IAnsiConsole console, object consoleLock) : IDisposable
+    {
+        private sealed class HostThrottleState
+        {
+            public int ActiveCount;
+            public DateTimeOffset RetryAt;
+            public DateTimeOffset LastLoggedRetryAt;
+        }
+
+        private readonly Dictionary<string, HostThrottleState> _activeThrottles = new(StringComparer.OrdinalIgnoreCase);
+        private StatusContext? _activeStatus;
+        private bool _isDiscovery;
+        private SearchState? _searchState;
+        private Timer? _countdownTimer;
+        private bool _disposed;
+
+        public int ThrottlePauseCount { get; private set; }
+
+        public void BeginDiscovery(StatusContext ctx)
+        {
+            lock (consoleLock)
+            {
+                if (_disposed) return;
+                _activeStatus = ctx;
+                _isDiscovery = true;
+                _searchState = null;
+                if (console.Profile.Capabilities.Interactive && _activeThrottles.Count > 0)
+                    StartTimerLocked();
+                RefreshStatusLocked();
+            }
+        }
+
+        public void BeginSearch(StatusContext ctx, SearchState state)
+        {
+            lock (consoleLock)
+            {
+                if (_disposed) return;
+                _activeStatus = ctx;
+                _isDiscovery = false;
+                _searchState = state;
+                if (console.Profile.Capabilities.Interactive && _activeThrottles.Count > 0)
+                    StartTimerLocked();
+                RefreshStatusLocked();
+            }
+        }
+
+        public void EndStatus()
+        {
+            lock (consoleLock)
+            {
+                _activeStatus = null;
+                _isDiscovery = false;
+                _searchState = null;
+                StopTimerLocked();
+            }
+        }
+
+        public void UpdateSearchProgress(DateTimeOffset runStartTime)
+        {
+            lock (consoleLock)
+            {
+                if (_disposed) return;
+                if (_searchState is not null)
+                    _searchState.LatestRunStartTime = runStartTime;
+                if (_activeStatus is not null)
+                    RefreshStatusLocked();
+            }
+        }
+
+        public void OnThrottleStatusChanged(ThrottleEvent ev)
+        {
+            lock (consoleLock)
+            {
+                if (_disposed) return;
+
+                if (ev.IsWaiting)
+                {
+                    var wasAnyActive = _activeThrottles.Count > 0;
+                    if (!_activeThrottles.TryGetValue(ev.Host, out var hostState))
+                    {
+                        hostState = new HostThrottleState();
+                        _activeThrottles[ev.Host] = hostState;
+                    }
+
+                    var isNewHostEpisode = hostState.ActiveCount == 0;
+                    hostState.ActiveCount++;
+                    if (ev.RetryAt > hostState.RetryAt)
+                        hostState.RetryAt = ev.RetryAt;
+
+                    if (!wasAnyActive)
+                        ThrottlePauseCount++;
+
+                    if (!console.Profile.Capabilities.Interactive)
+                    {
+                        if (isNewHostEpisode || hostState.RetryAt - hostState.LastLoggedRetryAt > TimeSpan.FromSeconds(1))
+                        {
+                            hostState.LastLoggedRetryAt = hostState.RetryAt;
+                            console.MarkupLine(
+                                $"[yellow]Rate limited:[/] HTTP 429 from {Markup.Escape(StripAnsiEscapeSequences(ev.Host))}. Waiting {FormatDelay(ev.Delay)} before retrying.");
+                        }
+                    }
+                    else if (_activeStatus is not null)
+                    {
+                        StartTimerLocked();
+                        RefreshStatusLocked();
+                    }
+                }
+                else
+                {
+                    if (_activeThrottles.TryGetValue(ev.Host, out var hostState))
+                    {
+                        hostState.ActiveCount--;
+                        if (hostState.ActiveCount <= 0)
+                            _activeThrottles.Remove(ev.Host);
+                    }
+
+                    if (_activeThrottles.Count == 0)
+                        StopTimerLocked();
+
+                    if (_activeStatus is not null && console.Profile.Capabilities.Interactive)
+                        RefreshStatusLocked();
+                }
+            }
+        }
+
+        private void OnTimerTick(object? state)
+        {
+            lock (consoleLock)
+            {
+                if (_disposed || _activeStatus is null || _activeThrottles.Count == 0)
+                    return;
+                RefreshStatusLocked();
+            }
+        }
+
+        private void StartTimerLocked()
+        {
+            _countdownTimer ??= new Timer(OnTimerTick, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        }
+
+        private void StopTimerLocked()
+        {
+            _countdownTimer?.Dispose();
+            _countdownTimer = null;
+        }
+
+        private void RefreshStatusLocked()
+        {
+            if (_activeStatus is null)
+                return;
+
+            string? throttledHost = null;
+            TimeSpan? remaining = null;
+            if (_activeThrottles.Count > 0)
+            {
+                var maxRetryAt = DateTimeOffset.MinValue;
+                foreach (var kvp in _activeThrottles)
+                {
+                    if (throttledHost is null || kvp.Value.RetryAt > maxRetryAt)
+                    {
+                        throttledHost = kvp.Key;
+                        maxRetryAt = kvp.Value.RetryAt;
+                    }
+                }
+
+                remaining = maxRetryAt - DateTimeOffset.UtcNow;
+            }
+
+            if (_isDiscovery)
+            {
+                _activeStatus.Status(FormatDiscoveryStatus(throttledHost, remaining));
+            }
+            else if (_searchState is not null)
+            {
+                _activeStatus.Status(FormatSearchStatus(
+                    _searchState.LatestRunStartTime,
+                    Volatile.Read(ref _searchState.RunCount),
+                    Volatile.Read(ref _searchState.MatchCount),
+                    Volatile.Read(ref _searchState.FetchCount),
+                    Volatile.Read(ref _searchState.CacheHits),
+                    Volatile.Read(ref _searchState.FetchFailCount),
+                    throttledHost,
+                    remaining));
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (consoleLock)
+            {
+                _disposed = true;
+                _activeStatus = null;
+                _isDiscovery = false;
+                _searchState = null;
+                StopTimerLocked();
+            }
+        }
+    }
+
+    internal static string FormatDelay(TimeSpan delay)
+    {
+        if (delay <= TimeSpan.Zero)
+            return "0s";
+        if (delay < TimeSpan.FromSeconds(1))
+            return $"{delay.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}s";
+        if (delay.TotalSeconds == Math.Truncate(delay.TotalSeconds))
+            return $"{(long)delay.TotalSeconds}s";
+        return $"{delay.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture)}s";
+    }
+
+    internal static string FormatRemaining(TimeSpan remaining)
+    {
+        if (remaining <= TimeSpan.Zero)
+            return "retrying...";
+        if (remaining < TimeSpan.FromSeconds(1))
+            return "retrying in <1s...";
+        return $"retrying in {(long)Math.Ceiling(remaining.TotalSeconds)}s...";
+    }
+
+    internal static string FormatDiscoveryStatus(string? throttledHost, TimeSpan? remaining)
+    {
+        if (throttledHost is null)
+            return "Discovering resource group...";
+
+        var safeHost = Markup.Escape(StripAnsiEscapeSequences(throttledHost));
+        return $"Discovering resource group...  |  [yellow]HTTP 429 ({safeHost}), {FormatRemaining(remaining ?? TimeSpan.Zero)}[/]";
+    }
+
+    internal static string FormatSearchStatus(
+        DateTimeOffset? latestRunStartTime,
+        int runCount,
+        int matchCount,
+        int fetchCount,
+        int cacheHits,
+        int fetchFailCount,
+        string? throttledHost,
+        TimeSpan? remaining)
+    {
+        if (throttledHost is not null)
+        {
+            var safeHost = Markup.Escape(StripAnsiEscapeSequences(throttledHost));
+            var throttleText = $"[yellow]HTTP 429 ({safeHost}), {FormatRemaining(remaining ?? TimeSpan.Zero)}[/]";
+            return runCount == 0
+                ? throttleText
+                : $"{throttleText}  |  Searched {runCount} run(s), {matchCount} match(es)";
+        }
+
+        if (runCount == 0 || latestRunStartTime is null)
+            return "Starting...";
+
+        return $"{latestRunStartTime.Value.UtcDateTime:yyyy-MM-dd}  |  " +
+               $"Searched {runCount} run(s), {matchCount} match(es)" +
+               $" ({fetchCount} fetched, {cacheHits} from cache)" +
+               (fetchFailCount > 0 ? $", {fetchFailCount} unreadable" : "") +
+               "...";
     }
 
     [GeneratedRegex("\u001b(?:][^\u0007\u001b]*(?:\u0007|\u001b\\\\)|\\[[0-?]*[ -/]*[@-~]|[@-Z\\\\-_])")]

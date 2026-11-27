@@ -15,7 +15,21 @@ internal record ResourceListResponse(
 
 internal record ResourceItem(
     [property: JsonPropertyName("id")] string Id,
-    [property: JsonPropertyName("kind")] string? Kind
+    [property: JsonPropertyName("kind")] string? Kind,
+    [property: JsonPropertyName("name")] string? Name = null,
+    [property: JsonPropertyName("location")] string? Location = null
+);
+
+internal record LogicAppSite(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("resourceGroup")] string ResourceGroup,
+    [property: JsonPropertyName("location")] string Location
+);
+
+internal record WorkflowSummary(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("state")] string State
 );
 
 internal record RunsListResponse(
